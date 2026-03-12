@@ -1,0 +1,15 @@
+# Ignorar carpetas de compilación de PlatformIO
+.pio/
+.vscode/
+
+# Ignorar archivos de credenciales
+config.h
+
+# Archivos temporales de Windows y Office
+~$*
+*.tmp
+Thumbs.db
+desktop.ini
+
+# Archivos del sistema
+*.DS_Store

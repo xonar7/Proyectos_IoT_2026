@@ -1,0 +1,10 @@
+# Credenciales — NUNCA subir al repositorio
+include/config.h
+
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# VS Code
+.vscode/
