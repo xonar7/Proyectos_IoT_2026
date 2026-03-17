@@ -6,243 +6,519 @@
  * Hardware   : ESP32 DevKit V1
  * Pin de datos: GPIO 21
  * Framework  : Arduino (PlatformIO)
- * Autor      : Ingeniero de Hardware Senior (Skill: SKILL_SENSOR.md)
- * Fecha      : 2026-03-12
- * Revisión   : 1.0
+ * Versión    : 2.0.0 (con WiFi + MQTT + Control Remoto)
+ * Autor      : Antigravity IoT Assistant
+ * Fecha      : 2026-03-17
  *
  * Descripción:
  *   Lee la temperatura del sensor DS18B20 conectado al GPIO 21
- *   usando el protocolo 1-Wire. La lectura es NO BLOQUEANTE
- *   (usa millis() en lugar de delay()). Incluye manejo completo
- *   de errores: sensor desconectado, NaN, valores fuera de rango.
+ *   usando el protocolo 1-Wire (lectura NO BLOQUEANTE con millis).
+ *   Publica telemetría vía MQTT a EMQX Cloud y suscribe a un
+ *   tópico de control remoto para ajustar parámetros en caliente.
  *
  * Circuito:
  *   DS18B20 Pin 1 (GND)  → GND del ESP32
- *   DS18B20 Pin 2 (DATA) → GPIO 21 del ESP32 (+ resistencia Pull-Up 4.7kΩ a 3.3V)
+ *   DS18B20 Pin 2 (DATA) → GPIO 21 del ESP32 (+ R Pull-Up 4.7kΩ a 3.3V)
  *   DS18B20 Pin 3 (VDD)  → 3.3V del ESP32
+ *
+ * ── CONTROL REMOTO ──────────────────────────────────────────
+ *   Broker   : EMQX Cloud (MQTT/TLS, puerto 8883)
+ *   CMD topic: ds18b20/nodo-01/cmd
+ *   ACK topic: ds18b20/nodo-01/cmd/ack
+ *   DATA topic: ds18b20/nodo-01/datos
+ *   STATUS topic: ds18b20/nodo-01/status
+ *
+ *   Comandos JSON disponibles:
+ *
+ *   1) Cambiar intervalo de muestreo:
+ *      {"cmd":"set_interval","segundos":5}  (rango: 1–3600 s)
+ *
+ *   2) Cambiar resolución del sensor:
+ *      {"cmd":"set_resolution","bits":12}   (9 | 10 | 11 | 12)
+ *
+ *   3) Activar/desactivar publicación MQTT:
+ *      {"cmd":"set_publish","activo":true}
+ *
+ *   4) Solicitar lectura inmediata:
+ *      {"cmd":"read_now"}
+ *
+ *   5) Solicitar estado del sistema:
+ *      {"cmd":"status"}
  *
  * Librerías (platformio.ini lib_deps):
  *   paulstoffregen/OneWire @ ^2.3.7
  *   milesburton/DallasTemperature @ ^3.11.0
+ *   knolleary/PubSubClient @ ^2.8.0
+ *   bblanchon/ArduinoJson @ ^7.2.0
  * ============================================================
  */
 
 #include <Arduino.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
 
 // ============================================================
-//  CONFIGURACIÓN DE HARDWARE
+//  CONFIGURACIÓN — Editar con tus datos antes de subir
 // ============================================================
 
-/** @brief Pin GPIO del ESP32 donde está conectado el bus 1-Wire del DS18B20. */
+// ── WiFi ─────────────────────────────────────────────────────
+#define WIFI_SSID           "Tu_Red_WiFi"
+#define WIFI_PASSWORD       "Tu_Contraseña"
+#define WIFI_TIMEOUT_MS     15000UL
+
+// ── MQTT / EMQX Cloud ────────────────────────────────────────
+#define MQTT_BROKER         "tu-cluster.emqx.cloud"
+#define MQTT_PORT           8883
+#define MQTT_USER           "tu_usuario"
+#define MQTT_PASSWORD_STR   "tu_password"
+#define MQTT_CLIENT_ID      "ds18b20-nodo-01-esp32"
+#define MQTT_KEEPALIVE_S    60
+#define MQTT_TIMEOUT_MS     10000UL
+
+// ── Tópicos ───────────────────────────────────────────────────
+#define DEVICE_ID           "ds18b20-nodo-01"
+#define MQTT_TOPIC_DATOS    "ds18b20/nodo-01/datos"
+#define MQTT_TOPIC_STATUS   "ds18b20/nodo-01/status"
+#define MQTT_TOPIC_CMD      "ds18b20/nodo-01/cmd"
+#define MQTT_TOPIC_CMD_ACK  "ds18b20/nodo-01/cmd/ack"
+#define FW_VERSION          "2.0.0"
+
+// ── Hardware ─────────────────────────────────────────────────
 constexpr uint8_t PIN_ONE_WIRE = 21;
 
-/** @brief Intervalo de muestreo en milisegundos (no bloqueante). */
-constexpr unsigned long INTERVALO_LECTURA_MS = 2000UL;
-
-/**
- * @brief Resolución del ADC interno del DS18B20.
- * Opciones: 9, 10, 11 o 12 bits.
- * - 9  bits → 0.5°C   precisión, ~94  ms conversión
- * - 10 bits → 0.25°C  precisión, ~188 ms conversión
- * - 11 bits → 0.125°C precisión, ~375 ms conversión
- * - 12 bits → 0.0625°C precisión, ~750 ms conversión ← DEFAULT
- */
-constexpr int RESOLUCION_BITS = 12;
+// ── Valores por defecto ───────────────────────────────────────
+constexpr unsigned long INTERVALO_DEFAULT_MS    = 2000UL;    // 2 segundos
+constexpr unsigned long INTERVALO_MIN_MS        = 1000UL;    // 1 segundo
+constexpr unsigned long INTERVALO_MAX_MS        = 3600000UL; // 1 hora
+constexpr int           RESOLUCION_DEFAULT_BITS = 12;
 
 /** @brief Rango válido de temperatura del DS18B20 (datasheet). */
 constexpr float TEMP_MIN_VALIDA = -55.0f;
 constexpr float TEMP_MAX_VALIDA = 125.0f;
 
 // ============================================================
-//  INSTANCIAS DE LIBRERÍAS
+//  INSTANCIAS
 // ============================================================
-
-/** @brief Instancia del bus 1-Wire en el pin definido. */
-OneWire oneWireBus(PIN_ONE_WIRE);
-
-/** @brief Driver DallasTemperature que opera sobre el bus 1-Wire. */
+OneWire           oneWireBus(PIN_ONE_WIRE);
 DallasTemperature sensors(&oneWireBus);
+WiFiClientSecure  wifiClient;
+PubSubClient      mqttClient(wifiClient);
 
 // ============================================================
-//  VARIABLES GLOBALES DE ESTADO (no bloqueante con millis)
+//  ESTADO DEL SISTEMA (ajustable remotamente)
 // ============================================================
 
-/** @brief Marca de tiempo de la última solicitud de conversión. */
-unsigned long tiempoUltimaSolicitud = 0;
+/** @brief Intervalo de muestreo actual en ms (ajustable con set_interval). */
+unsigned long intervaloLecturaMs = INTERVALO_DEFAULT_MS;
 
-/** @brief Bandera: indica si ya se solicitó una conversión y estamos esperando el resultado. */
-bool esperandoConversion = false;
+/** @brief Resolución del sensor en bits (ajustable con set_resolution). */
+int resolucionBits = RESOLUCION_DEFAULT_BITS;
 
-/** @brief Número de sensores detectados en el bus 1-Wire. */
+/** @brief Publicar lecturas por MQTT (toggle con set_publish). */
+bool mqttPublishActivo = true;
+
+/** @brief Número de sensores detectados en el bus. */
 uint8_t numSensoresDetectados = 0;
 
-// ============================================================
-//  DECLARACIÓN DE FUNCIONES AUXILIARES
-// ============================================================
+// ── Temporización no bloqueante ───────────────────────────────
+unsigned long tiempoUltimaSolicitud  = 0;
+bool          esperandoConversion    = false;
 
+// ── Reconexión MQTT no bloqueante ────────────────────────────
+unsigned long tiempoUltimaReconexion = 0;
+constexpr unsigned long MQTT_RECONEXION_INTERVALO_MS = 5000UL;
+
+// ── Contador de lecturas ─────────────────────────────────────
+static uint32_t lecturaContador = 0;
+
+// ============================================================
+//  DECLARACIÓN DE FUNCIONES
+// ============================================================
 void inicializarSensores();
+void conectarWiFi();
+bool conectarMQTT();
+void mantenerConexiones();
 void solicitarConversion();
-void leerYReportarTemperatura();
+void leerYPublicarTemperatura();
 bool validarTemperatura(float temperatura);
+void publicarEstado(const char* status);
+void mqttCallback(char* topic, byte* payload, unsigned int length);
+void procesarComando(const char* payload, unsigned int length);
+void publicarAck(const char* cmd, const char* resultado, const char* detalle);
+void publicarLectura(float tempC);
 
 // ============================================================
 //  SETUP
 // ============================================================
-
 void setup() {
     Serial.begin(115200);
-    while (!Serial) {
-        ; // Esperar a que el puerto serial esté listo (necesario en algunas placas)
-    }
+    while (!Serial) { ; }
 
-    Serial.println("\n========================================");
-    Serial.println("  Nodo Temperatura DS18B20 - ESP32");
-    Serial.println("  GPIO: " + String(PIN_ONE_WIRE) + " | Resolución: " + String(RESOLUCION_BITS) + " bits");
-    Serial.println("  Protocolo: 1-Wire | Framework: Arduino");
-    Serial.println("========================================\n");
+    Serial.println("\n========================================================");
+    Serial.println("  Nodo Temperatura DS18B20 v2.0 - ESP32");
+    Serial.println("  GPIO: " + String(PIN_ONE_WIRE) + " | Res: " + String(resolucionBits) + " bits");
+    Serial.println("  MQTT Control Remoto activo");
+    Serial.println("========================================================\n");
 
     inicializarSensores();
+    conectarWiFi();
+
+    wifiClient.setInsecure();
+    mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
+    mqttClient.setKeepAlive(MQTT_KEEPALIVE_S);
+    mqttClient.setCallback(mqttCallback);
+    mqttClient.setBufferSize(512);
+
+    conectarMQTT();
 }
 
 // ============================================================
 //  LOOP PRINCIPAL (no bloqueante)
 // ============================================================
-
 void loop() {
+    // Mantener conexiones WiFi y MQTT activas
+    mantenerConexiones();
+
     unsigned long tiempoActual = millis();
 
-    // --- FASE 1: Solicitar conversión ---
-    // Si no hay una conversión pendiente y ya pasó el intervalo, solicitar una nueva.
+    // ── Fase 1: Solicitar conversión ──────────────────────
     if (!esperandoConversion) {
-        if (tiempoActual - tiempoUltimaSolicitud >= INTERVALO_LECTURA_MS) {
+        if (tiempoActual - tiempoUltimaSolicitud >= intervaloLecturaMs) {
             solicitarConversion();
             tiempoUltimaSolicitud = tiempoActual;
-            esperandoConversion = true;
+            esperandoConversion   = true;
         }
     }
-
-    // --- FASE 2: Leer resultado cuando la conversión está completa ---
-    // El DS18B20 necesita al menos 750 ms a 12 bits para completar la conversión.
-    // Como INTERVALO_LECTURA_MS = 2000ms, garantizamos que la conversión ya terminó.
-    // En una implementación más optimizada, se puede reducir el intervalo a 800 ms.
+    // ── Fase 2: Leer resultado cuando la conversión terminó ─
     else {
-        leerYReportarTemperatura();
+        leerYPublicarTemperatura();
         esperandoConversion = false;
     }
 
-    // Aquí se pueden agregar otras tareas del sistema sin bloquear (WiFi, MQTT, etc.)
+    // Procesar mensajes MQTT entrantes (comandos)
+    mqttClient.loop();
 }
 
 // ============================================================
-//  IMPLEMENTACIÓN DE FUNCIONES AUXILIARES
+//  FUNCIÓN: mqttCallback
+//  Recibe mensajes del broker. Filtra el tópico CMD y
+//  delega a procesarComando().
 // ============================================================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+    if (strcmp(topic, MQTT_TOPIC_CMD) != 0) return;
+    if (length == 0) return;
 
-/**
- * @brief Inicializa la librería DallasTemperature, detecta sensores en el bus
- *        y configura la resolución deseada.
- */
+    char buf[256] = {};
+    size_t copyLen = (length < sizeof(buf) - 1) ? length : sizeof(buf) - 1;
+    memcpy(buf, payload, copyLen);
+    buf[copyLen] = '\0';
+
+    Serial.printf("[CMD] Recibido (%d bytes): %s\n", length, buf);
+    procesarComando(buf, copyLen);
+}
+
+// ============================================================
+//  FUNCIÓN: procesarComando
+//  Parsea JSON y ejecuta el comando de control remoto.
+// ============================================================
+void procesarComando(const char* payload, unsigned int length) {
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, payload, length);
+    if (err) {
+        Serial.printf("[CMD] Error JSON: %s\n", err.c_str());
+        publicarAck("unknown", "ERROR", err.c_str());
+        return;
+    }
+
+    const char* cmd = doc["cmd"] | "";
+
+    // ── set_interval ─────────────────────────────────────
+    if (strcmp(cmd, "set_interval") == 0) {
+        unsigned long nuevoSeg = doc["segundos"] | 0UL;
+        unsigned long nuevoMs  = nuevoSeg * 1000UL;
+
+        if (nuevoMs < INTERVALO_MIN_MS || nuevoMs > INTERVALO_MAX_MS) {
+            publicarAck(cmd, "ERROR", "Rango valido: 1-3600 segundos");
+            return;
+        }
+
+        char detalle[64];
+        snprintf(detalle, sizeof(detalle),
+                 "Intervalo: %lus → %lus",
+                 intervaloLecturaMs / 1000, nuevoSeg);
+        intervaloLecturaMs = nuevoMs;
+        Serial.printf("[CMD] %s\n", detalle);
+        publicarAck(cmd, "OK", detalle);
+    }
+
+    // ── set_resolution ───────────────────────────────────
+    else if (strcmp(cmd, "set_resolution") == 0) {
+        int nuevaBits = doc["bits"] | 0;
+
+        if (nuevaBits < 9 || nuevaBits > 12) {
+            publicarAck(cmd, "ERROR", "Valores validos: 9, 10, 11 o 12 bits");
+            return;
+        }
+
+        resolucionBits = nuevaBits;
+        sensors.setResolution(resolucionBits);
+
+        char detalle[48];
+        snprintf(detalle, sizeof(detalle), "Resolucion: %d bits", resolucionBits);
+        Serial.printf("[CMD] %s\n", detalle);
+        publicarAck(cmd, "OK", detalle);
+    }
+
+    // ── set_publish ──────────────────────────────────────
+    else if (strcmp(cmd, "set_publish") == 0) {
+        mqttPublishActivo = doc["activo"] | mqttPublishActivo;
+
+        char detalle[48];
+        snprintf(detalle, sizeof(detalle),
+                 "Publicacion MQTT: %s", mqttPublishActivo ? "ACTIVA" : "PAUSADA");
+        Serial.printf("[CMD] %s\n", detalle);
+        publicarAck(cmd, "OK", detalle);
+    }
+
+    // ── read_now ─────────────────────────────────────────
+    else if (strcmp(cmd, "read_now") == 0) {
+        publicarAck(cmd, "OK", "Lectura inmediata en curso");
+        tiempoUltimaSolicitud = 0;
+        esperandoConversion   = false;
+    }
+
+    // ── status ───────────────────────────────────────────
+    else if (strcmp(cmd, "status") == 0) {
+        char detalle[128];
+        snprintf(detalle, sizeof(detalle),
+                 "sensores=%d res=%dbits intervalo=%lus publish=%s lecturas=%lu",
+                 numSensoresDetectados, resolucionBits,
+                 intervaloLecturaMs / 1000,
+                 mqttPublishActivo ? "si" : "no",
+                 lecturaContador);
+        publicarAck(cmd, "OK", detalle);
+    }
+
+    // ── desconocido ──────────────────────────────────────
+    else {
+        char detalle[64];
+        snprintf(detalle, sizeof(detalle), "Comando desconocido: '%s'", cmd);
+        Serial.printf("[CMD] %s\n", detalle);
+        publicarAck(cmd, "ERROR", detalle);
+    }
+}
+
+// ============================================================
+//  FUNCIÓN: publicarAck
+// ============================================================
+void publicarAck(const char* cmd, const char* resultado, const char* detalle) {
+    if (!mqttClient.connected()) return;
+
+    JsonDocument ack;
+    ack["device_id"] = DEVICE_ID;
+    ack["cmd"]       = cmd;
+    ack["resultado"] = resultado;
+    ack["detalle"]   = detalle;
+    ack["lecturas"]  = lecturaContador;
+
+    char buffer[256];
+    serializeJson(ack, buffer, sizeof(buffer));
+
+    Serial.printf("[CMD] ACK → %s\n", buffer);
+    mqttClient.publish(MQTT_TOPIC_CMD_ACK, buffer, false);
+}
+
+// ============================================================
+//  FUNCIÓN: publicarLectura
+// ============================================================
+void publicarLectura(float tempC) {
+    if (!mqttClient.connected() || !mqttPublishActivo) return;
+
+    JsonDocument doc;
+    doc["device_id"]     = DEVICE_ID;
+    doc["fw_version"]    = FW_VERSION;
+    doc["temperatura_c"] = serialized(String(tempC, 4));
+    doc["temperatura_f"] = serialized(String(tempC * 9.0f / 5.0f + 32.0f, 4));
+    doc["resolucion"]    = resolucionBits;
+    doc["lectura"]       = lecturaContador;
+
+    char buffer[256];
+    size_t n = serializeJson(doc, buffer, sizeof(buffer));
+
+    bool ok = mqttClient.publish(MQTT_TOPIC_DATOS, buffer, false);
+    if (!ok) {
+        Serial.println(F("[MQTT] ✗ Fallo al publicar temperatura"));
+    }
+    (void)n;
+}
+
+// ============================================================
+//  FUNCIÓN: publicarEstado
+// ============================================================
+void publicarEstado(const char* status) {
+    if (!mqttClient.connected()) return;
+    char payload[96];
+    snprintf(payload, sizeof(payload),
+             "{\"status\":\"%s\",\"device_id\":\"%s\",\"fw\":\"%s\"}",
+             status, DEVICE_ID, FW_VERSION);
+    mqttClient.publish(MQTT_TOPIC_STATUS, payload, true);
+}
+
+// ============================================================
+//  FUNCIÓN: inicializarSensores
+// ============================================================
 void inicializarSensores() {
     sensors.begin();
-
-    // Detectar cuántos sensores DS18B20 hay en el bus
     numSensoresDetectados = sensors.getDeviceCount();
 
     if (numSensoresDetectados == 0) {
-        Serial.println("❌ ERROR CRÍTICO: No se detectaron sensores DS18B20 en el bus 1-Wire.");
-        Serial.println("   Verifique:");
-        Serial.println("   1. Resistencia Pull-Up de 4.7kΩ entre DATA y 3.3V.");
-        Serial.println("   2. Conexión física del sensor al GPIO " + String(PIN_ONE_WIRE) + ".");
-        Serial.println("   3. Alimentación del sensor (VDD=3.3V, GND=GND).");
-        Serial.println("   El sistema continuará intentando cada " + String(INTERVALO_LECTURA_MS / 1000) + " segundos.\n");
+        Serial.println("❌ ERROR: No se detectaron sensores DS18B20.");
+        Serial.println("   Verifique Pull-Up 4.7kΩ y conexión al GPIO " + String(PIN_ONE_WIRE));
         return;
     }
 
-    Serial.print("✅ Sensores DS18B20 detectados en el bus: ");
+    Serial.print("✅ Sensores DS18B20 detectados: ");
     Serial.println(numSensoresDetectados);
 
-    // Configurar resolución para todos los sensores del bus
-    sensors.setResolution(RESOLUCION_BITS);
+    sensors.setResolution(resolucionBits);
+    sensors.setWaitForConversion(false);   // Modo asíncrono (no bloqueante)
 
-    // Modo asíncrono: requestTemperatures() NO bloquea, retorna inmediatamente.
-    // La conversión ocurre en el sensor durante RESOLUCION_BITS ms.
-    sensors.setWaitForConversion(false);
-
-    Serial.println("✅ Resolución configurada: " + String(RESOLUCION_BITS) + " bits (±" +
-                   String(0.0625f * (16 >> (12 - RESOLUCION_BITS)), 4) + "°C)");
-    Serial.println("✅ Sistema listo. Iniciando lecturas...\n");
+    Serial.println("✅ Resolución: " + String(resolucionBits) + " bits");
+    Serial.println("✅ Intervalo de muestreo: " + String(intervaloLecturaMs / 1000) + " s");
+    Serial.println("✅ Sistema listo. Iniciando lecturas + MQTT...\n");
 }
 
-/**
- * @brief Solicita al DS18B20 que inicie la conversión de temperatura.
- *        Con setWaitForConversion(false), esta llamada retorna inmediatamente.
- */
+// ============================================================
+//  FUNCIÓN: conectarWiFi (bloqueante — solo en setup)
+// ============================================================
+void conectarWiFi() {
+    Serial.printf("[WiFi] Conectando a '%s'", WIFI_SSID);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+    uint32_t inicio = millis();
+    while (WiFi.status() != WL_CONNECTED) {
+        if (millis() - inicio > WIFI_TIMEOUT_MS) {
+            Serial.println(F(" ✗ TIMEOUT — operando sin WiFi"));
+            return;
+        }
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.printf(" ✓ IP: %s\n", WiFi.localIP().toString().c_str());
+}
+
+// ============================================================
+//  FUNCIÓN: conectarMQTT
+// ============================================================
+bool conectarMQTT() {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    Serial.printf("[MQTT] Conectando a %s:%d\n", MQTT_BROKER, MQTT_PORT);
+
+    const char* lwt = "{\"status\":\"offline\",\"device_id\":\"" DEVICE_ID "\"}";
+
+    uint32_t inicio = millis();
+    while (!mqttClient.connected()) {
+        if (millis() - inicio > MQTT_TIMEOUT_MS) {
+            Serial.printf("[MQTT] Timeout. Estado: %d\n", mqttClient.state());
+            return false;
+        }
+        if (mqttClient.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD_STR,
+                               MQTT_TOPIC_STATUS, 1, true, lwt)) {
+            publicarEstado("online");
+            mqttClient.subscribe(MQTT_TOPIC_CMD, 1);
+            Serial.println(F("[MQTT] ✓ Conectado. Suscrito al tópico CMD."));
+            return true;
+        }
+        delay(1000);
+    }
+    return false;
+}
+
+// ============================================================
+//  FUNCIÓN: mantenerConexiones (no bloqueante)
+// ============================================================
+void mantenerConexiones() {
+    if (WiFi.status() != WL_CONNECTED) {
+        WiFi.reconnect();
+        return;
+    }
+
+    if (!mqttClient.connected()) {
+        unsigned long ahora = millis();
+        if (ahora - tiempoUltimaReconexion >= MQTT_RECONEXION_INTERVALO_MS) {
+            tiempoUltimaReconexion = ahora;
+            const char* lwt = "{\"status\":\"offline\",\"device_id\":\"" DEVICE_ID "\"}";
+            if (mqttClient.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD_STR,
+                                   MQTT_TOPIC_STATUS, 1, true, lwt)) {
+                publicarEstado("online");
+                mqttClient.subscribe(MQTT_TOPIC_CMD, 1);
+                Serial.println(F("[MQTT] ✓ Reconectado."));
+            } else {
+                Serial.printf("[MQTT] Fallo reconexión. Estado: %d\n", mqttClient.state());
+            }
+        }
+    }
+}
+
+// ============================================================
+//  FUNCIÓN: solicitarConversion
+// ============================================================
 void solicitarConversion() {
-    // Re-detectar sensores si en la inicialización no se encontraron
     if (numSensoresDetectados == 0) {
         numSensoresDetectados = sensors.getDeviceCount();
         if (numSensoresDetectados > 0) {
-            Serial.println("✅ Sensor detectado en el bus. Reconectando...");
-            sensors.setResolution(RESOLUCION_BITS);
+            sensors.setResolution(resolucionBits);
             sensors.setWaitForConversion(false);
+            Serial.println("✅ Sensor recuperado.");
         } else {
-            Serial.println("⚠️  Sin sensores. Reintentando en " + String(INTERVALO_LECTURA_MS / 1000) + "s...");
+            Serial.println("⚠️  Sin sensores. Reintentando...");
             return;
         }
     }
-
-    sensors.requestTemperatures(); // Dispara la conversión (no bloqueante)
+    sensors.requestTemperatures();
 }
 
-/**
- * @brief Lee el resultado de la última conversión y lo reporta por Serial.
- *        Incluye validaciones completas de error.
- */
-void leerYReportarTemperatura() {
-    if (numSensoresDetectados == 0) {
-        return; // No hay sensores, no intentar leer
-    }
+// ============================================================
+//  FUNCIÓN: leerYPublicarTemperatura
+// ============================================================
+void leerYPublicarTemperatura() {
+    if (numSensoresDetectados == 0) return;
 
-    // Obtener temperatura en °C del primer sensor (índice 0)
-    float tempCelsius = sensors.getTempCByIndex(0);
+    float tempC = sensors.getTempCByIndex(0);
 
-    // --- MANEJO DE ERRORES ---
-
-    // Error 1: Sensor desconectado (la librería retorna DEVICE_DISCONNECTED_C = -127.0°C)
-    if (tempCelsius == DEVICE_DISCONNECTED_C) {
-        Serial.println("❌ ERROR: Sensor DS18B20 desconectado (DEVICE_DISCONNECTED).");
-        Serial.println("   Verifique la conexión física al GPIO " + String(PIN_ONE_WIRE) + ".");
-        numSensoresDetectados = 0; // Forzar re-detección en el próximo ciclo
+    if (tempC == DEVICE_DISCONNECTED_C) {
+        Serial.println("❌ ERROR: Sensor DS18B20 desconectado.");
+        numSensoresDetectados = 0;
         return;
     }
 
-    // Error 2: Valor NaN (Not a Number) — fallo de CRC u error en el scratchpad
-    if (isnan(tempCelsius)) {
-        Serial.println("⚠️  ADVERTENCIA: Lectura inválida (NaN). Posible fallo de CRC.");
-        Serial.println("   Causas: ruido en el bus, cable largo sin Pull-Up adecuado.");
+    if (isnan(tempC)) {
+        Serial.println("⚠️  Lectura inválida (NaN). Fallo de CRC.");
         return;
     }
 
-    // Error 3: Valor fuera del rango físico del sensor (datasheet: -55°C a +125°C)
-    if (!validarTemperatura(tempCelsius)) {
-        Serial.print("⚠️  ADVERTENCIA: Temperatura fuera de rango físico: ");
-        Serial.print(tempCelsius, 1);
-        Serial.println(" °C (válido: -55°C a +125°C). Descartando lectura.");
+    if (!validarTemperatura(tempC)) {
+        Serial.printf("⚠️  Temperatura fuera de rango: %.1f °C\n", tempC);
         return;
     }
 
-    // --- LECTURA VÁLIDA: Mostrar resultado en °C (Sistema Internacional) ---
-    Serial.print("Temperatura: ");
-    Serial.print(tempCelsius, 1);
-    Serial.println(" °C");
+    lecturaContador++;
+    float tempF = tempC * 9.0f / 5.0f + 32.0f;
+
+    Serial.printf("🌡️  Temp: %.4f °C  |  %.4f °F  |  lectura #%lu\n",
+                  tempC, tempF, lecturaContador);
+
+    publicarLectura(tempC);
 }
 
-/**
- * @brief Valida que la temperatura esté dentro del rango físico del DS18B20.
- * @param temperatura Valor de temperatura en °C a validar.
- * @return true si la temperatura es válida, false si está fuera del rango.
- */
+// ============================================================
+//  FUNCIÓN: validarTemperatura
+// ============================================================
 bool validarTemperatura(float temperatura) {
     return (temperatura >= TEMP_MIN_VALIDA && temperatura <= TEMP_MAX_VALIDA);
 }
